@@ -44,11 +44,18 @@ class Service:
         self.link = Link(self.gate, self.vault)
         self._tor = TorProcess()
         self._save_lock = threading.Lock()
+        self._route_lock = threading.Lock()
 
     # ── connexion ──
 
     def connect(self, mode: str, progress=lambda pct: None) -> str:
         """Etablit la route demandee et la prouve. Renvoie l'IP de sortie Tor si connue."""
+        if mode != TOR:
+            self._tor.stop()  # interrompt aussi un demarrage de Tor encore en cours
+        with self._route_lock:
+            return self._connect(mode, progress)
+
+    def _connect(self, mode: str, progress) -> str:
         self.gate.set_route(Route(mode if mode != DIRECT else TOR))  # tout est ferme pendant le changement
         if mode == DIRECT:
             self.gate.set_route(Route(DIRECT))
@@ -92,6 +99,7 @@ class Service:
         """`reference` : nom du fichier video, pour privilegier la meme version."""
         hits: list[Hit] = []
         errors: dict[str, str] = {}
+        blocked: RouteBlocked | None = None
         sources = self.active()
         if not sources:
             return Result([], {"SubVeil": "aucune source active"})
@@ -101,11 +109,16 @@ class Service:
                 source = jobs[job]
                 try:
                     hits += job.result()
+                except RouteBlocked as e:
+                    blocked = e
+                    continue
                 except NetError as e:
                     errors[source.name] = str(e)
                 except Exception:  # une source qui change de format ne doit pas couler les autres
                     errors[source.name] = "réponse inattendue"
                 on_partial(Result(self.rank(hits, q, reference), dict(errors)))
+        if blocked:
+            raise blocked
         return Result(self.rank(hits, q, reference), errors)
 
     @staticmethod
@@ -116,14 +129,18 @@ class Service:
             s = TRUST.get(h.source, 0) + 4 * math.log10(1 + h.downloads) - 6 * h.hearing - 8 * h.pack
             if ref:
                 s += 60 * len(ref & tokens(h.release)) / len(ref)
-            season, episode = episode_of(h.release)
-            if episode is not None and (episode != q.episode or season not in (None, q.season)):
+            if not Service._fits(h, q):
                 s -= 80
             return s
 
         order = {c: i for i, c in enumerate(q.langs)}
         unique = {(h.source, h.ref): h for h in hits}.values()
         return sorted(unique, key=lambda h: (order.get(h.lang, 99), -score(h)))
+
+    @staticmethod
+    def _fits(h: Hit, q: Query) -> bool:
+        season, episode = episode_of(h.release)
+        return episode in (None, q.episode) and season in (None, q.season)
 
     # ── telechargement ──
 
@@ -143,19 +160,27 @@ class Service:
             raise guard.GuardError("Cette archive ne contient pas l'épisode demandé.")
         return max(matching, key=lambda s: s.cues)
 
+    def _place(self, target: Target) -> tuple[Path, str]:
+        if target.video:
+            return target.video.parent, target.video.stem
+        return (Path(self.settings.folder) / safe_filename(target.title),
+                safe_filename(f"{target.title} - S{target.season:02d}E{target.episode:02d}"))
+
+    def existing(self, target: Target, lang: str) -> Path | None:
+        """Sous-titre deja present dans cette langue."""
+        folder, stem = self._place(target)
+        return next((p for ext in ("srt", "ass") if (p := folder / f"{stem}.{lang}.{ext}").is_file()), None)
+
     def save(self, sub: guard.Subtitle, lang: str, target: Target) -> Path:
         """Ecrit sans jamais ecraser ni sortir du dossier choisi."""
-        if target.video:
-            folder, stem = target.video.parent, target.video.stem
-        else:
-            folder = Path(self.settings.folder) / safe_filename(target.title)
-            stem = safe_filename(f"{target.title} - S{target.season:02d}E{target.episode:02d}")
+        folder, stem = self._place(target)
         folder.mkdir(parents=True, exist_ok=True)
         suffix = f".{lang}" if lang in LANGS else ""
         payload = sub.text.encode("utf-8-sig")
         with self._save_lock:
             for n in range(1, 1000):
-                path = folder / f"{stem}{f' ({n})' if n > 1 else ''}{suffix}.{sub.ext}"
+                # "nom.2.fr.srt" : le nom commence toujours comme la video, les lecteurs le reconnaissent.
+                path = folder / f"{stem}{f'.{n}' if n > 1 else ''}{suffix}.{sub.ext}"
                 try:
                     with open(path, "xb") as f:
                         f.write(payload)
@@ -171,7 +196,8 @@ class Service:
         """Mode automatique : le meilleur resultat qui passe l'analyse."""
         result = self.search(q, reference)
         last = "Aucun sous-titre trouvé."
-        for hit in result.hits[:5]:
+        # Sans personne pour verifier, on ecarte ce qui annonce un autre episode.
+        for hit in [h for h in result.hits if self._fits(h, q)][:5]:
             try:
                 return self.save(self.open(hit, q.season, q.episode), hit.lang, target), hit
             except RouteBlocked:

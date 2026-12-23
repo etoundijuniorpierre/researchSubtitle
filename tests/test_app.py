@@ -4,7 +4,8 @@ from pathlib import Path
 from subveil import config, guard
 from subveil.config import Settings, Vault
 from subveil.names import episode_of, parse_video, safe_filename
-from subveil.service import Service, Target
+from subveil.net import NetError, RouteBlocked
+from subveil.service import Result, Service, Target
 from subveil.sources import Hit, Query, Show, subtitle_links
 
 class App(unittest.TestCase):
@@ -57,6 +58,21 @@ class App(unittest.TestCase):
         for p in (a, b): self.assertTrue(p.resolve().is_relative_to((self.d / "out").resolve()))
         v = self.d / "Dark.S01E02.mkv"; v.write_bytes(b"")
         self.assertEqual(s.save(guard.Subtitle("", "ass", 1, 0, "x"), "fr", Target("Dark", 1, 2, v)).name, "Dark.S01E02.fr.ass")
+
+    def test_batch_skips_wrong_and_existing(self):
+        s = Service(Settings(folder=str(self.d / "out"))); q = Query(Show("Dark"), 1, 2, ("fr",)); t = Target("Dark", 1, 2)
+        wrong, right = Hit("opensubtitles", "fr", "Dark.S01E03", "x"), Hit("opensubtitles", "fr", "Dark.S01E02", "y")
+        opened = []
+        s.open = lambda h, *_: opened.append(h.ref) or guard.Subtitle("", "srt", 1, 0, "ok")
+        s.search = lambda *_: Result([wrong], {})
+        with self.assertRaises(NetError): s.grab(q, t)
+        self.assertIsNone(s.existing(t, "fr"))
+        s.search = lambda *_: Result([wrong, right], {})
+        path, _ = s.grab(q, t); self.assertEqual((opened, s.existing(t, "fr")), (["y"], path)); self.assertIsNone(s.existing(t, "en"))
+
+    def test_dead_relay_is_not_reported_as_no_result(self):
+        s = Service(Settings())  # aucune route active
+        with self.assertRaises(RouteBlocked): s.search(Query(Show("Dark", "tt5753856"), 1, 2, ("fr",)))
 
     def test_page_links(self):
         html = '<a href="/s/a.srt">A</a><a href="http://x.com/b.srt">B</a><a href="https://127.0.0.1/c.srt">C</a><a href="x.exe">D</a><a href="javascript:1//.srt">E</a><a href="d%20e.zip?k=1#z">F</a>'

@@ -94,7 +94,7 @@ class Anonymity(unittest.TestCase):
 
     def run_redirects(self, chain, **k):
         g, sent = Gate(Route(DIRECT)), []
-        def fake(method, url, stream, headers, body, limit):
+        def fake(method, url, stream, headers, body, limit, epoch):
             sent.append((url, headers)); loc = chain.get(url)
             return Response(302 if loc else 200, {"location": loc} if loc else {}, b"", url)
         with mock.patch.object(g, "_send", fake): g.get(next(iter(chain)), "a", headers={"X-API-Key": "secret"}, **k)
@@ -108,6 +108,18 @@ class Anonymity(unittest.TestCase):
         for to in ("http://a.com/", "https://127.0.0.1/", "https://evil.com/"):
             with self.assertRaises(NetError): self.run_redirects({"https://a.com/1": to}, hosts=("a.com",))
         with self.assertRaises(NetError): self.run_redirects({"https://a.com/1": "https://a.com/1"})
+
+    def test_request_never_continues_on_another_route(self):
+        g = Gate(Route(PROXY, "127.0.0.1", self.port)); hops = []
+        def fake(method, url, stream, headers, body, limit, epoch):
+            hops.append(url)
+            if len(hops) == 1:  # l'utilisateur passe en direct pendant que la premiere reponse arrive
+                g.set_route(Route(DIRECT)); return Response(302, {"location": "https://b.com/"}, b"", url)
+            return real(method, url, stream, headers, body, limit, epoch)
+        real = g._send
+        with self.no_direct(), mock.patch.object(g, "_send", fake), self.assertRaises(net.RouteChanged):
+            g.get("https://a.com/", "a")
+        self.assertEqual(len(hops), 2)
 
     def test_compressed_bomb_is_cut(self):
         import gzip, time

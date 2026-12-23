@@ -10,7 +10,7 @@ from urllib.robotparser import RobotFileParser
 from .config import Vault
 from .lang import ISO3, LANGS, SUBSOURCE, guess
 from .names import episode_of, normalize, similar, tokens
-from .net import Gate, NetError, check_url
+from .net import Gate, NetError, RouteBlocked, check_url
 
 FILE_LIMIT = 30 << 20
 SUB_EXT = (".srt", ".ass", ".ssa", ".vtt", ".zip")
@@ -136,7 +136,7 @@ class Catalog:
             raise error
         wanted = tokens(text)
         relevant = [s for s in shows if s.anilist or wanted <= tokens(" ".join((s.title, *s.aliases)))
-                    or max(similar(text, n) for n in (s.title, *s.aliases)) >= 0.6]
+                    or max(similar(text, n) for n in (s.title, *s.aliases)) >= 0.7]
         return relevant or shows
 
     def episodes(self, show: Show) -> list[Episode]:
@@ -260,9 +260,16 @@ class SubSource(Source):
             return []
         out = []
         for lang in q.langs:
-            for name in LANGS[lang].subsource[:3]:
-                data = self._get(f"{self.API}/subtitles", {"movieId": _int(movie.get("movieId")), "language": name,
-                                                           "limit": 100, "sort": "popular"}, self._auth())
+            for i, name in enumerate(LANGS[lang].subsource[:3]):
+                try:
+                    data = self._get(f"{self.API}/subtitles", {"movieId": _int(movie.get("movieId")), "language": name,
+                                                               "limit": 100, "sort": "popular"}, self._auth())
+                except RouteBlocked:
+                    raise
+                except NetError:
+                    if i == 0:
+                        raise
+                    continue  # variante regionale que l'API ne connait pas
                 for s in _list(data, "data"):
                     info = s.get("releaseInfo")
                     names = [_text(n) for n in info] if isinstance(info, list) else [_text(info)]

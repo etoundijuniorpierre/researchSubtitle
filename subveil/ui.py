@@ -7,7 +7,7 @@ import sys
 import threading
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, Signal
+from PySide6.QtCore import QObject, QRunnable, Qt, QThreadPool, QTimer, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QGuiApplication, QPainter, QPainterPath, QPalette, QPen
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
@@ -96,10 +96,12 @@ class Signals(QObject):
     done = Signal(object)
     failed = Signal(str)
     progress = Signal(object)
+    blocked = Signal(str)
 
 
 class Job(QRunnable):
     alive: set["Job"] = set()
+    on_blocked = None  # appele des qu'une requete decouvre que le relais est tombe
 
     def __init__(self, work, done, failed, progress=None):
         super().__init__()
@@ -109,6 +111,8 @@ class Job(QRunnable):
         self.s.failed.connect(failed)
         if progress:
             self.s.progress.connect(progress)
+        if Job.on_blocked:
+            self.s.blocked.connect(Job.on_blocked)
         for sig in (self.s.done, self.s.failed):
             sig.connect(lambda _=None: Job.alive.discard(self))
         Job.alive.add(self)
@@ -117,6 +121,9 @@ class Job(QRunnable):
     def run(self):
         try:
             result = self.work(self.s.progress.emit)
+        except RouteBlocked as e:
+            self.s.blocked.emit(str(e))
+            self.s.failed.emit(str(e))
         except (NetError, GuardError, ValueError) as e:
             self.s.failed.emit(str(e))
         except OSError as e:
@@ -387,7 +394,14 @@ class Window(QMainWindow):
         self.show_: Show | None = None
         self.episodes: list[Episode] = []
         self.video: Path | None = None
-        self.sub: tuple[Subtitle, Hit] | None = None
+        self.sub: tuple[Subtitle, Hit, Target | None] | None = None
+        self.video_episode = (0, 0)
+        self.wanted: Query | None = None
+        self.wanted_video: Path | None = None
+        self.batching = False
+        self.opening = QTimer(self, singleShot=True, interval=250)
+        self.opening.timeout.connect(self.open_selected)
+        Job.on_blocked = self.route_lost
         self.lines: list[tuple[str, str]] = []
         self.ticket = {"catalog": 0, "episodes": 0, "search": 0, "open": 0, "route": 0}
         self.stop = threading.Event()
@@ -576,7 +590,7 @@ class Window(QMainWindow):
         self.pill.setStyleSheet(f"color: {color}; font-weight: 600;")
 
     def refresh_buttons(self):
-        ready = self.online and self.show_ is not None
+        ready = self.online and self.show_ is not None and not self.batching
         self.go.setEnabled(ready)
         self.all.setEnabled(ready and any(e.season == self.season.value() for e in self.episodes))
         self.link_button.setEnabled(self.online)
@@ -606,6 +620,9 @@ class Window(QMainWindow):
 
     def refresh_episode(self, *_):
         s, e = self.season.value(), self.episode.value()
+        if self.video and (s, e) != self.video_episode:
+            self.video = None  # autre episode : il ne va plus a cote de cette video
+            self.refresh_where()
         title = next((x.title for x in self.episodes if (x.season, x.number) == (s, e)), "")
         known = [x.number for x in self.episodes if x.season == s]
         if not title and self.episodes:
@@ -644,16 +661,25 @@ class Window(QMainWindow):
         def failed(message):
             if t != self.ticket["route"]:
                 return
-            self.set_pill("Bloqué", RED)
-            self.banner_text.setText(f"{message} Aucune requête ne sort tant que la connexion n'est pas sûre.")
-            self.banner.show()
-            self.refresh_buttons()
+            self.show_blocked(message)
 
         def progress(p):
             if t == self.ticket["route"]:
                 self.set_pill(f"Connexion à Tor… {p} %", MUTED)
 
         Job(lambda report: self.service.connect(mode, report), done, failed, progress)
+
+    def show_blocked(self, message: str):
+        self.online = False
+        self.set_pill("Bloqué", RED)
+        self.banner_text.setText(f"{message} Aucune requête ne sort tant que la connexion n'est pas sûre.")
+        self.banner.show()
+        self.refresh_buttons()
+
+    def route_lost(self, message: str):
+        """Le relais est tombe en cours d'usage (et non pendant un changement de connexion)."""
+        if self.online:
+            self.show_blocked(message)
 
     def new_identity(self):
         self.connect_route(TOR)
@@ -728,7 +754,7 @@ class Window(QMainWindow):
         if not (self.online and self.show_):
             return
         q, t = self.current_query(), self.take("search")
-        self.wanted = q
+        self.wanted, self.wanted_video = q, self.video
         self.pages.setCurrentIndex(0)
         self.results.clear()
         self.center_title.setText(f"{q.show.title} · S{q.season:02d}E{q.episode:02d}")
@@ -768,16 +794,27 @@ class Window(QMainWindow):
         Job(lambda _: self.service.link.inspect(url), done, lambda e: self.say(e) if t == self.ticket["search"] else None)
 
     def open_hit(self, item, _=None):
+        """Attend que la selection se pose : parcourir la liste au clavier ne telecharge pas tout."""
+        self.take("open")
+        if item:
+            self.clear_preview("Téléchargement et analyse…")
+            self.opening.start()
+
+    def open_selected(self):
+        item = self.results.currentItem()
         if not item:
             return
         hit: Hit = item.data(0, Qt.ItemDataRole.UserRole)
         season, episode, t = self.season.value(), self.episode.value(), self.take("open")
-        self.clear_preview("Téléchargement et analyse…")
+        # Le nom du fichier se decide ici : changer d'episode ensuite ne renomme pas ce sous-titre.
+        target = Target(self.wanted.show.title, self.wanted.season, self.wanted.episode, self.wanted_video) if self.wanted else None
+        if self.wanted:
+            season, episode = self.wanted.season, self.wanted.episode
 
         def done(sub):
             if t != self.ticket["open"]:
                 return
-            self.sub, self.lines = (sub, hit), cues(sub)
+            self.sub, self.lines = (sub, hit, target), cues(sub)
             self.slider.setRange(0, max(0, len(self.lines) - 1))
             self.slider.setValue(0)
             self.show_cue(0)
@@ -810,9 +847,9 @@ class Window(QMainWindow):
     def save(self):
         if not self.sub:
             return
-        sub, hit = self.sub
-        title = self.show_.title if self.show_ else "Sous-titres"
-        target = Target(title, self.season.value(), self.episode.value(), self.video)
+        sub, hit, target = self.sub
+        if target is None:  # lien colle : c'est l'utilisateur qui dit de quel episode il s'agit
+            target = Target(self.show_.title if self.show_ else "Sous-titres", self.season.value(), self.episode.value(), self.video)
         Job(lambda _: self.service.save(sub, hit.lang, target), self.saved, self.say)
 
     def saved(self, path: Path):
@@ -848,6 +885,7 @@ class Window(QMainWindow):
 
     def run_batch(self, title: str, tasks: list):
         self.stop.clear()
+        self.batching = True
         self.take("search")
         self.pages.setCurrentIndex(1)
         self.center_title.setText(title)
@@ -855,8 +893,7 @@ class Window(QMainWindow):
         for name, _ in tasks:
             self.batch.addTopLevelItem(QTreeWidgetItem([name, "En attente"]))
         self.stop_button.show()
-        self.go.setEnabled(False)
-        self.all.setEnabled(False)
+        self.refresh_buttons()
 
         def work(report):
             good = 0
@@ -866,6 +903,9 @@ class Window(QMainWindow):
                 report((i, "Recherche…", None))
                 try:
                     q, target = prepare()
+                    if present := self.service.existing(target, q.langs[0]):
+                        report((i, f"Déjà présent · {present.name}", None))
+                        continue
                     path, hit = self.service.grab(q, target, target.video.name if target.video else "")
                     good += 1
                     report((i, f"{LANGS[hit.lang].name if hit.lang else '?'} · {path.name}", path))
@@ -887,6 +927,7 @@ class Window(QMainWindow):
                 self.saved(path)
 
         def end(message):
+            self.batching = False
             self.stop_button.hide()
             self.refresh_buttons()
             self.say(message)
@@ -914,15 +955,17 @@ class Window(QMainWindow):
             self.say("Aucune vidéo reconnue.")
         elif not self.online:
             self.say("La connexion n'est pas prête.")
+        elif self.batching:
+            self.say("Un téléchargement en série est déjà en cours.")
         elif len(files) > 1:
             self.grab_videos(files)
         else:
             title, season, episode = parse_video(files[0].stem)
-            self.video = files[0]
-            self.refresh_where()
             self.query.setText(title)
             self.season.setValue(season or 1)
             self.episode.setValue(episode or 1)
+            self.video, self.video_episode = files[0], (season or 1, episode or 1)
+            self.refresh_where()
             self.find_show(then=self.search)
 
     def closeEvent(self, e):
@@ -957,4 +1000,6 @@ def main() -> int:
     app = make_app()
     window = Window(Service())
     window.show()
-    return app.exec()
+    code = app.exec()
+    # Tout est enregistre et Tor est arrete : inutile d'attendre une requete encore en vol.
+    os._exit(code)

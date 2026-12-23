@@ -36,6 +36,10 @@ class RouteBlocked(NetError):
     """Le relais d'anonymat manque : rien n'est sorti."""
 
 
+class RouteChanged(NetError):
+    """L'utilisateur a change de connexion : la requete lancee avant est abandonnee."""
+
+
 @dataclass(frozen=True)
 class Route:
     mode: str = TOR
@@ -197,6 +201,7 @@ class Gate:
         self._identity = secrets.token_hex(8)
         self._verified = False
         self._turn: dict[str, int] = {}
+        self._epoch = 0
 
     # ── route ──
 
@@ -223,6 +228,7 @@ class Gate:
     def _reset(self) -> None:
         self._identity = secrets.token_hex(8)
         self._verified = False
+        self._epoch += 1
         old, self._pools = self._pools, {}
         for pool in old.values():
             try:
@@ -230,8 +236,10 @@ class Gate:
             except Exception:  # une requete en cours sur l'ancienne route : elle echouera seule
                 pass
 
-    def _pool(self, stream: str) -> httpcore.ConnectionPool:
+    def _pool(self, stream: str, epoch: int) -> httpcore.ConnectionPool:
         with self._lock:
+            if epoch != self._epoch:
+                raise RouteChanged("La connexion a changé : requête annulée.")
             if stream not in self._pools:
                 r = self._route
                 if r.mode == DIRECT:
@@ -261,12 +269,12 @@ class Gate:
         with self._verify_lock:
             if self._route.mode != TOR or self._verified:
                 return ""
-            identity = self._identity
-            data = self._send("GET", TOR_CHECK, "check", {}, None, 1 << 16).json()
+            epoch = self._epoch
+            data = self._send("GET", TOR_CHECK, "check", {}, None, 1 << 16, epoch).json()
             if not isinstance(data, dict) or data.get("IsTor") is not True:
                 raise RouteBlocked("Ce relais n'est pas Tor. Tout est bloqué par sécurité.")
             with self._lock:
-                if identity == self._identity:
+                if epoch == self._epoch:
                     self._verified = True
             return str(data.get("IP", ""))
 
@@ -280,6 +288,7 @@ class Gate:
         return self._request("POST", url, stream, None, {"Content-Type": "application/json"}, body, hosts, limit)
 
     def _request(self, method, url, stream, params, headers, body, hosts, limit) -> Response:
+        epoch = self._epoch
         self.verify()
         if params:
             url += ("&" if "?" in url else "?") + urlencode(params, quote_via=quote)
@@ -291,7 +300,7 @@ class Gate:
                 raise NetError(f"Redirection refusée vers {host}.")
             if host != origin:  # une cle API ne suit jamais une redirection vers un autre site
                 headers = {k: v for k, v in headers.items() if k.lower() not in SENSITIVE}
-            r = self._send(method, url, stream, headers, body, limit)
+            r = self._send(method, url, stream, headers, body, limit, epoch)
             if r.status in (301, 302, 303, 307, 308) and r.headers.get("location"):
                 url = urljoin(url, r.headers["location"])
                 if r.status in (301, 302, 303):
@@ -300,7 +309,7 @@ class Gate:
             return r
         raise NetError("Trop de redirections.")
 
-    def _send(self, method, url, stream, headers, body, limit) -> Response:
+    def _send(self, method, url, stream, headers, body, limit, epoch) -> Response:
         check_url(url)
         base = {"User-Agent": USER_AGENT, "Accept": "*/*", "Accept-Language": "en-US,en;q=0.5",
                 "Accept-Encoding": "gzip, deflate"}
@@ -314,8 +323,12 @@ class Gate:
         attempts = 2 if method == "GET" else 1
         for attempt in range(attempts):
             try:
-                return self._once(method, clean, url, stream, base, body, limit)
-            except RouteBlocked:
+                return self._once(method, clean, url, stream, base, body, limit, epoch)
+            except RouteBlocked as e:
+                if epoch != self._epoch:
+                    raise RouteChanged("La connexion a changé : requête annulée.") from e
+                raise
+            except NetError:
                 raise
             except httpcore.TimeoutException as e:
                 error, cause = NetError("Délai dépassé."), e
@@ -333,10 +346,10 @@ class Gate:
             return "Certificat TLS invalide : connexion coupée."
         return text if text.startswith(("Relais", "Le relais", "Adresse", "DNS", "Identifiants")) else "Connexion impossible."
 
-    def _once(self, method, clean, url, stream, headers, body, limit) -> Response:
+    def _once(self, method, clean, url, stream, headers, body, limit, epoch) -> Response:
         deadline = time.monotonic() + self.TOTAL
         timeouts = {"connect": 25.0, "read": 25.0, "write": 15.0, "pool": 30.0}
-        with self._pool(stream).stream(method, clean, headers=list(headers.items()), content=body,
+        with self._pool(stream, epoch).stream(method, clean, headers=list(headers.items()), content=body,
                                        extensions={"timeout": timeouts}) as r:
             got = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in r.headers}
             data = _read_capped(r, got.get("content-encoding", "").strip().lower(), limit, deadline)
