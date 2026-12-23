@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+subveil/bin/
+subveil/_guard_hash.py
+build/
+dist/
+*.spec
+tests/fuzz.exe
